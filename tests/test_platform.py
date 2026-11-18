@@ -8,27 +8,29 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 import uuid
 
 import httpx
 import pytest
 
-# 必须在导入 app 之前配置环境
-TEST_DIR = f"/tmp/platform-test-{uuid.uuid4().hex[:8]}"
-os.environ["PLATFORM_DB"] = os.path.join(TEST_DIR, "test.db")
-os.environ["PLATFORM_NODES"] = (
-    "node-a|模拟节点A|http://testnode-a:9001|8192,"
-    "node-b|模拟节点B|http://testnode-b:9002|8192"
-)
-os.environ["NODE_CALL_TIMEOUT"] = "1.0"
-os.environ["LOAD_TIMEOUT"] = "4"
-os.environ["POLL_INTERVAL"] = "0.2"
-os.environ["HEALTH_INTERVAL"] = "3600"  # 测试中手动驱动健康监测
+from conftest import TEST_DIR
+from app import config
+from node import simulator                    # noqa: E402
+
+
+def _reset_db():
+    """每个用例全新 SQLite（路径以 config 为准，避免环境变量漂移）。"""
+    from app import db as db_mod
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            os.remove(config.DB_PATH + suffix)
+        except FileNotFoundError:
+            pass
+    db_mod._conn = None
+
 
 from app.main import app as platform_app          # noqa: E402
-from app import config, service                    # noqa: E402
-from node import simulator                         # noqa: E402
+from app import service                           # noqa: E402
 
 
 class RoutingTransport(httpx.AsyncBaseTransport):
@@ -52,15 +54,14 @@ class RoutingTransport(httpx.AsyncBaseTransport):
 async def client():
     # 每台模拟器独立实例、独立内存态；每用例全新 SQLite 库
     os.makedirs(TEST_DIR, exist_ok=True)
-    if os.path.exists(os.environ["PLATFORM_DB"]):
-        os.remove(os.environ["PLATFORM_DB"])
-    from app import db as db_mod
-    db_mod._conn = None
+    _reset_db()
     # ASGI 测试传输下用 0 表示直接抛连接异常；真实 uvicorn 下用长挂起复现超时
-    sim_a = simulator.create_app("node-a", "模拟节点A", 8192, 0.3, 0.15,
-                                 unreachable_sleep=0)
-    sim_b = simulator.create_app("node-b", "模拟节点B", 8192, 0.3, 0.15,
-                                 unreachable_sleep=0)
+    sim_a = simulator.create_app(
+        "node-a", "模拟节点A", 8192, 0.3, 0.15, unreachable_sleep=0,
+        initial_credential=config.INITIAL_CREDENTIALS["node-a"])
+    sim_b = simulator.create_app(
+        "node-b", "模拟节点B", 8192, 0.3, 0.15, unreachable_sleep=0,
+        initial_credential=config.INITIAL_CREDENTIALS["node-b"])
     transport = RoutingTransport(sim_a, sim_b)
     async with httpx.AsyncClient(base_url="http://platform", transport=transport,
                                  timeout=10) as c:

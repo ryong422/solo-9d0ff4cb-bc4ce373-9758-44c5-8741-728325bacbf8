@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from . import config, db, models, node_client
+from . import config, credentials, db, models, node_client
 
 
 def now() -> str:
@@ -22,6 +22,10 @@ NODE_RUNTIME: dict[str, dict[str, Any]] = {
 }
 
 _bg_tasks: set[asyncio.Task] = set()
+
+# 正在等待节点 HTTP 回执的加载请求。请求在途期间节点可能尚未执行，
+# 此时的查询结果（unknown）不能证明加载未生效，轮询/对账必须让其继续等待。
+_INFLIGHT_LOADS: set[str] = set()
 
 
 def _spawn(coro) -> None:
@@ -48,6 +52,9 @@ def init_db() -> None:
                 "VALUES(?,?,?,?,?)",
                 (n.node_id, n.name, n.base_url, n.capacity_mb, now()),
             )
+        credentials.ensure_rows(conn)
+    # 之后所有节点调用都从 SQLite 账本读取当前凭据（初始值仅在首次建行时使用）
+    node_client.CREDENTIAL_PROVIDER = credentials.credential_provider
 
 
 def log_event(conn, event_type: str, detail: str, deployment_id: str | None = None,
@@ -107,13 +114,15 @@ def node_book() -> list[dict[str, Any]]:
     for r in rows:
         used = _node_usage(db.connect(), r["node_id"])
         rt = NODE_RUNTIME.get(r["node_id"], {})
-        out.append({
+        item = {
             "node_id": r["node_id"], "name": r["name"], "base_url": r["base_url"],
             "capacity_mb": r["capacity_mb"], "used_mb": used,
             "free_mb": r["capacity_mb"] - used,
             "online": rt.get("online"), "detail": rt.get("detail", ""),
             "mode": rt.get("mode", ""), "last_check": rt.get("last_check"),
-        })
+        }
+        item.update(credentials.node_book_extra(r["node_id"]))
+        out.append(item)
     return out
 
 
@@ -265,9 +274,13 @@ async def _load_replica(rid: str) -> None:
         log_event(conn, "LOAD_SEND", f"向 {node.name} 下发加载 {dep['model_name']}（epoch={rep['epoch']}）",
                   dep["id"], rid, node.node_id)
 
-    result = await node_client.load(
-        node.base_url, dep["model_name"], rid, rep["epoch"], rep["mem_mb"]
-    )
+    _INFLIGHT_LOADS.add(rid)
+    try:
+        result = await node_client.load(
+            node.base_url, dep["model_name"], rid, rep["epoch"], rep["mem_mb"]
+        )
+    finally:
+        _INFLIGHT_LOADS.discard(rid)
 
     with db.tx() as conn:
         cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rid,)).fetchone()
@@ -276,10 +289,13 @@ async def _load_replica(rid: str) -> None:
         if result.ok:
             log_event(conn, "LOAD_ACK", f"{node.name} 受理加载，等待确认", dep["id"], rid, node.node_id)
             mark_node_online(node.node_id)
-        elif result.transport_failed:
+        elif result.uncertain:
+            # 传输失联或凭据被拒：请求是否被执行未知，必须保留占用待核。
+            # 凭据被拒尤其不能当作“未占用”释放——轮换前可能已受理并仍在加载。
             _set_replica(conn, rid, models.REP_TIMEOUT, error=result.error)
-            log_event(conn, "LOAD_TIMEOUT", result.error, dep["id"], rid, node.node_id)
-            mark_node_lost(node.node_id, result.error)
+            log_event(conn, "LOAD_UNVERIFIED", result.error, dep["id"], rid, node.node_id)
+            if result.transport_failed:
+                mark_node_lost(node.node_id, result.error)
             _evaluate(conn, dep["id"])
         else:
             # 节点明确拒绝/HTTP 故障：确认未占用，释放本侧预留
@@ -304,14 +320,22 @@ async def poll_loading() -> None:
             cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rep["id"],)).fetchone()
             if cur["status"] != models.REP_LOADING or cur["epoch"] != rep["epoch"]:
                 continue
+            if rep["id"] in _INFLIGHT_LOADS and result.ok \
+                    and (result.data or {}).get("status") == "unknown":
+                # 加载请求仍在途（可能被节点扣留/排队），节点尚未执行，
+                # unknown 不代表未生效；等待加载调用本身返回后再判定
+                continue
             remote = (result.data or {}).get("status") if result.ok else None
-            if result.transport_failed:
-                mark_node_lost(node.node_id, result.error)
-                if waited >= config.LOAD_TIMEOUT:
+            if result.uncertain:
+                if result.transport_failed:
+                    mark_node_lost(node.node_id, result.error)
+                if not result.transport_failed or waited >= config.LOAD_TIMEOUT:
+                    # 凭据被拒：节点没有执行本次查询，状态仍未知，立即保留占用待核；
+                    # 传输失败：超过加载时限才转待核，未超时继续等待。
                     _set_replica(conn, rep["id"], models.REP_TIMEOUT,
-                                 error=result.error or "节点失联，加载状态未知")
-                    log_event(conn, "LOAD_TIMEOUT",
-                              f"等待 {waited:.0f}s 仍无法确认，保留占用待核",
+                                 error=result.error or "节点状态未知，保留占用待核")
+                    log_event(conn, "LOAD_UNVERIFIED",
+                              f"等待 {waited:.0f}s 无法确认：{result.error}，保留占用待核",
                               dep["id"], rep["id"], node.node_id)
                     _evaluate(conn, dep["id"])
                 # 未超时则继续等待，维持 LOADING 与预留
@@ -363,9 +387,10 @@ async def request_release(rid: str, reason: str) -> None:
         cur = conn.execute("SELECT * FROM replicas WHERE id=?", (rid,)).fetchone()
         if cur["status"] != models.REP_RELEASING:
             return
-        if result.transport_failed:
-            conn.execute("UPDATE replicas SET last_error=? WHERE id=?",
-                         (f"卸载未确认：{result.error}，保持占用待对账", rid))
+        if result.failed:
+            # 传输失败或凭据被拒：节点可能仍持有加载，保持释放中并记录原因
+            conn.execute("UPDATE replicas SET last_error=?,updated_at=? WHERE id=?",
+                         (f"卸载未确认：{result.error}，保持占用待对账", now(), rid))
         else:
             log_event(conn, "UNLOAD_ACK", "节点受理卸载，等待确认释放", dep["id"], rid, node.node_id)
 
@@ -386,6 +411,16 @@ async def poll_releasing() -> None:
             if result.transport_failed:
                 conn.execute("UPDATE replicas SET last_error=?,updated_at=? WHERE id=?",
                              (f"节点失联无法对账：{result.error}，继续保留占用", now(), rep["id"]))
+                continue
+            if result.auth_failed:
+                # 节点拒绝凭据，查询未执行：无法判断副本是否存在，保留占用并提示先完成轮换
+                msg = f"节点拒绝工作凭据，无法核实：{result.error}，继续保留占用"
+                conn.execute("UPDATE replicas SET last_error=?,updated_at=? WHERE id=?",
+                             (msg, now(), rep["id"]))
+                if cur["last_error"] != msg:  # 避免每轮轮询重复刷事件
+                    log_event(conn, "RELEASE_AUTH_BLOCKED",
+                              "凭据被拒，无法核实/卸载，保持释放中",
+                              dep["id"], rep["id"], node.node_id)
                 continue
             remote = (result.data or {}).get("status")
             if remote in ("unknown", "unloaded"):
@@ -426,6 +461,14 @@ async def reconcile(dep_id: str) -> dict:
                 notes.append(note)
                 log_event(conn, "RECONCILE_BLOCKED", note, dep_id, cur["id"], node.node_id)
                 continue
+            if result.auth_failed:
+                # 凭据不一致时查询未执行，节点真实状态未知：保留占用，提示先完成/核实轮换
+                note = (f"{node.name} 拒绝工作凭据（{result.error}），副本 {cur['id']} "
+                        f"保持{models.REP_STATUS_CN[cur['status']]}并继续保留显存，"
+                        "请先在节点账本完成轮换核实后再对账")
+                notes.append(note)
+                log_event(conn, "RECONCILE_AUTH_BLOCKED", note, dep_id, cur["id"], node.node_id)
+                continue
             remote = (result.data or {}).get("status")
             st = cur["status"]
             if remote == "loaded":
@@ -445,6 +488,12 @@ async def reconcile(dep_id: str) -> dict:
                     notes.append(f"{node.name} 上副本正常加载中状态一致")
             elif remote in ("unknown", "unloaded"):
                 mark_node_online(node.node_id)
+                if cur["id"] in _INFLIGHT_LOADS:
+                    note = (f"{node.name} 上暂未见到副本，但加载请求仍在途，"
+                            f"副本 {cur['id']} 保持{models.REP_STATUS_CN[st]}继续观察")
+                    notes.append(note)
+                    log_event(conn, "RECONCILE_INFLIGHT", note, dep_id, cur["id"], node.node_id)
+                    continue
                 if st in (models.REP_TIMEOUT, models.REP_UNVERIFIED, models.REP_RELEASING):
                     _set_replica(conn, cur["id"], models.REP_RELEASED,
                                  error=f"对账确认节点无残留（remote={remote}）", released=True)

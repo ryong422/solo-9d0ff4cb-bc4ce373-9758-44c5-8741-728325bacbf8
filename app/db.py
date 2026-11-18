@@ -57,7 +57,37 @@ CREATE TABLE IF NOT EXISTS events (
     detail         TEXT,
     created_at     TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS node_credentials (
+    node_id             TEXT PRIMARY KEY REFERENCES nodes(node_id),
+    credential          TEXT NOT NULL,
+    version             INTEGER NOT NULL DEFAULT 1,
+    rotated_at          TEXT,
+    pending_credential  TEXT,
+    pending_version     INTEGER,
+    rotation_state      TEXT NOT NULL DEFAULT 'IDLE',
+    rotation_error      TEXT,
+    rotation_started_at TEXT,
+    updated_at          TEXT NOT NULL
+);
 """
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """为旧库补齐凭据表（CREATE TABLE IF NOT EXISTS 已覆盖全新库）。"""
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS node_credentials (
+               node_id             TEXT PRIMARY KEY REFERENCES nodes(node_id),
+               credential          TEXT NOT NULL,
+               version             INTEGER NOT NULL DEFAULT 1,
+               rotated_at          TEXT,
+               pending_credential  TEXT,
+               pending_version     INTEGER,
+               rotation_state      TEXT NOT NULL DEFAULT 'IDLE',
+               rotation_error      TEXT,
+               rotation_started_at TEXT,
+               updated_at          TEXT NOT NULL
+           )"""
+    )
 
 
 def connect() -> sqlite3.Connection:
@@ -70,6 +100,8 @@ def connect() -> sqlite3.Connection:
         _conn.execute("PRAGMA foreign_keys=ON")
         _conn.execute("PRAGMA busy_timeout=30000")
         _conn.executescript(SCHEMA)
+        _migrate(_conn)
+        _conn.commit()
     return _conn
 
 

@@ -47,6 +47,11 @@
                 margin-bottom:8px; font-size:13px; } .toast-item.err{background:#991b1b;}
   .controls button { margin-top:6px; }
   details summary { cursor:pointer; font-size:13px; color:var(--blue); margin:6px 0; }
+  .cred { display:flex; justify-content:space-between; align-items:center; gap:8px;
+          font-size:12px; margin-top:6px; padding-top:6px; border-top:1px dashed #e5e7eb; }
+  .cred .fp { font-family:ui-monospace,Menlo,monospace; color:#475569; }
+  .cred button { padding:3px 9px; font-size:12px; }
+  .cred-note { font-size:12px; color:#92400e; margin-top:4px; }
 </style>
 </head>
 <body>
@@ -81,6 +86,9 @@
       </div>
       <div class="card">
         <h2>故障注入（节点模拟）</h2>
+        <div class="muted" style="margin-bottom:8px">
+          先点“扣留加载”，提交部署后再“放行加载”，即可让一个在轮换前受理的请求在轮换生效后才到达执行。
+        </div>
         <div id="fault-panel"></div>
       </div>
     </div>
@@ -129,13 +137,45 @@ function renderNodes(nodes){
     const cls = pct>=100?'full':(pct>=70?'warn':'');
     const online = n.online===true ? badge('在线','success')
       : n.online===false ? badge('失联','danger') : badge('未探测','secondary');
+    const credState = n.state ? badge(n.state_cn, n.badge) : badge('未知','secondary');
+    const rotating = n.state==='PENDING_INSTALL' || n.state==='UNRESOLVED';
+    const verifyBtn = rotating
+      ? `<button class="ghost" onclick="verifyCred('${n.node_id}')">核实凭据</button>` : '';
+    const rotateBtn = n.state==='UNRESOLVED'
+      ? `<button class="warn" onclick="rotateCred('${n.node_id}')" disabled
+                 title="轮换结果未核实，禁止再次生成凭据">轮换（待核）</button>`
+      : `<button onclick="rotateCred('${n.node_id}')">轮换凭据</button>`;
     return `<div class="node">
       <div class="title"><span>${esc(n.name)} <span class="muted">(${esc(n.node_id)})</span></span>${online}</div>
       <div class="bar"><div class="${cls}" style="width:${pct}%"></div></div>
       <div class="muted">已预留 ${n.used_mb} / ${n.capacity_mb} MB · 剩余 ${n.free_mb} MB
       ${n.mode?` · 模拟模式: ${esc(n.mode)}`:''}<br>${esc(n.detail||'')} · ${esc(n.last_check||'')}</div>
+      <div class="cred">
+        <span>工作凭据 ${credState}
+          <span class="muted">· v${esc(n.credential_version??'-')}</span>
+          <span class="fp">${esc(n.credential_fingerprint||'')}</span></span>
+        <span>${verifyBtn}${rotateBtn}</span>
+      </div>
+      ${n.rotated_at?`<div class="muted">上次轮换生效: ${esc(n.rotated_at)}</div>`:''}
+      ${n.rotation_error?`<div class="cred-note">待核原因：${esc(n.rotation_error)}</div>`:''}
     </div>`;
   }).join('');
+}
+async function rotateCred(id){
+  try{ const r = await api(`/api/nodes/${id}/rotate`,{method:'POST',body:'{}'});
+    const s = r.rotation;
+    toast(`轮换 ${id}: ${s.state_cn} v${s.credential_version}` + (s.rotation_error?`（${s.rotation_error}）`:''),
+          s.state!=='ACTIVE');
+    refresh();
+  }catch(e){ toast('轮换失败: '+e.message,true); }
+}
+async function verifyCred(id){
+  try{ const r = await api(`/api/nodes/${id}/credential/verify`,{method:'POST'});
+    const s = r.rotation;
+    toast(`核实 ${id}: ${s.state_cn} v${s.credential_version}` + (s.rotation_error?`（${s.rotation_error}）`:''),
+          s.state!=='ACTIVE');
+    refresh();
+  }catch(e){ toast('核实失败: '+e.message,true); }
 }
 
 function renderFaults(nodes){
@@ -148,6 +188,8 @@ function renderFaults(nodes){
       <button class="danger" onclick="setControl('${n.node_id}',{mode:'unreachable'})">模拟失联</button>
       <button class="ghost" onclick="setControl('${n.node_id}',{load_fail:true})">下次加载失败</button>
       <button class="ghost" onclick="setControl('${n.node_id}',{load_fail:false,ack_delay:4})">迟到回执4s</button>
+      <button class="ghost" onclick="setControl('${n.node_id}',{hold_loads:true})">扣留加载</button>
+      <button class="ghost" onclick="setControl('${n.node_id}',{hold_loads:false})">放行加载</button>
       <button class="ghost" onclick="resetNode('${n.node_id}')">重置节点</button>
     </div>`).join('');
 }
@@ -188,7 +230,8 @@ function renderDeps(deps){
 async function act(id, kind){
   try{ const r = await api(`/api/deployments/${id}/${kind}`,{method:'POST'});
     if(r.reconcile_notes){ r.reconcile_notes.forEach(n=>toast(n)); }
-    else toast(kind==='retry'?'已重新调度':'操作完成'); refresh();
+    else toast(kind==='retry'?'已重新调度':'操作完成');
+    refresh();
   }catch(e){ toast(e.message,true); }
 }
 function renderEvents(events){

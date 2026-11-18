@@ -51,3 +51,23 @@ DEP_BADGE = {
     DEP_FAILED: "danger",
     DEP_UNVERIFIED: "warning",
 }
+
+# 节点工作凭据轮换状态
+CRED_IDLE = "IDLE"                    # 初始凭据，尚未轮换
+CRED_PENDING_INSTALL = "PENDING_INSTALL"  # 已生成新凭据，等待节点确认生效
+CRED_ACTIVE = "ACTIVE"                # 新凭据已在节点生效，旧凭据已吊销
+CRED_UNRESOLVED = "UNRESOLVED"        # 节点凭据状态不明/不一致，需人工核查，禁止猜测
+
+CRED_STATE_CN = {
+    CRED_IDLE: "初始凭据",
+    CRED_PENDING_INSTALL: "轮换中",
+    CRED_ACTIVE: "已轮换",
+    CRED_UNRESOLVED: "轮换待核",
+}
+
+CRED_STATE_BADGE = {
+    CRED_IDLE: "secondary",
+    CRED_PENDING_INSTALL: "info",
+    CRED_ACTIVE: "success",
+    CRED_UNRESOLVED: "warning",
+}

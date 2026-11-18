@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import config, node_client, service
+from . import config, credentials, node_client, service
 
 
 class DeployBody(BaseModel):
@@ -27,6 +27,12 @@ class ControlBody(BaseModel):
     unload_delay: float | None = Field(default=None, ge=0, le=60)
     ack_delay: float | None = Field(default=None, ge=0, le=60)
     load_fail: bool | None = None
+    hold_loads: bool | None = None
+
+
+class RotateBody(BaseModel):
+    # 可选：运维可指定新凭据；留空则由平台生成 256bit 随机值
+    new_credential: str | None = Field(default=None, min_length=8, max_length=256)
 
 
 async def _poll_loop() -> None:
@@ -51,6 +57,13 @@ async def _health_loop() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     service.init_db()
+    # 收尾上一次进程遗留的未决轮换（用已持久化的待切换凭据核实，不回退旧凭据）
+    try:
+        notes = await credentials.resume_pending()
+        for note in notes:
+            print(f"[credential] 启动核实 {note}")
+    except Exception as exc:
+        print(f"[credential] 启动核实失败 {exc.__class__.__name__}: {exc}")
     poller = asyncio.create_task(_poll_loop())
     health = asyncio.create_task(_health_loop())
     # 启动即做一次健康探测
@@ -75,6 +88,32 @@ async def index():
 @app.get("/api/nodes")
 async def get_nodes():
     return service.node_book()
+
+
+@app.get("/api/credentials")
+async def get_credentials():
+    """各节点工作凭据轮换状态（只返回指纹与状态，不返回明文）。"""
+    return credentials.all_credentials()
+
+
+@app.post("/api/nodes/{node_id}/rotate")
+async def rotate_node_credential(node_id: str, body: RotateBody | None = None):
+    """单节点轮换工作凭据：节点确认后旧凭据立即失效。"""
+    if node_id not in config.NODE_MAP:
+        raise HTTPException(404, "节点不存在")
+    summary = await credentials.rotate(node_id, body.new_credential if body else None)
+    return {"node_id": node_id, "rotation": summary,
+            "credentials": credentials.all_credentials()}
+
+
+@app.post("/api/nodes/{node_id}/credential/verify")
+async def verify_node_credential(node_id: str):
+    """核实轮换结果（回执不明/重启后使用），决定已轮换或仍需人工。"""
+    if node_id not in config.NODE_MAP:
+        raise HTTPException(404, "节点不存在")
+    summary = await credentials.verify(node_id)
+    return {"node_id": node_id, "rotation": summary,
+            "credentials": credentials.all_credentials()}
 
 
 @app.post("/api/deployments", status_code=201)
@@ -111,7 +150,7 @@ async def events(limit: int = 30):
 
 @app.post("/api/nodes/{node_id}/control")
 async def node_control(node_id: str, body: ControlBody):
-    """代理故障注入到对应模拟节点。"""
+    """代理故障注入到对应模拟节点（控制面不带工作凭据，模拟独立管理口）。"""
     if node_id not in config.NODE_MAP:
         raise HTTPException(404, "节点不存在")
     url = config.NODE_MAP[node_id].base_url + "/control"

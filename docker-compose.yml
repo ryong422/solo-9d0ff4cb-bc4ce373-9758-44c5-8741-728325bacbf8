@@ -6,6 +6,8 @@ services:
     environment:
       PLATFORM_DB: /data/platform.db
       PLATFORM_NODES: "node-a|模拟节点A|http://node-a:9001|8192,node-b|模拟节点B|http://node-b:9002|8192"
+      # 初始工作凭据：与 node-* 的 NODE_CREDENTIAL 一一对应（可用 .env 覆盖）
+      PLATFORM_NODE_CREDENTIALS: "node-a|${NODE_A_CREDENTIAL:-local-node-a-initial-cred-6f1c2a},node-b|${NODE_B_CREDENTIAL:-local-node-b-initial-cred-9b7e40}"
       NODE_CALL_TIMEOUT: "1.5"
       LOAD_TIMEOUT: "30"
       POLL_INTERVAL: "1"
@@ -30,6 +32,11 @@ services:
       CAPACITY_MB: "8192"
       DEFAULT_LOAD_DELAY: "0.4"
       DEFAULT_UNLOAD_DELAY: "0.2"
+      # 初始工作凭据；轮换后写入 NODE_STATE_FILE，重启不会复活旧凭据
+      NODE_CREDENTIAL: "${NODE_A_CREDENTIAL:-local-node-a-initial-cred-6f1c2a}"
+      NODE_STATE_FILE: /data/node-state.json
+    volumes:
+      - node-a-data:/data
     ports:
       - "9001:9001"
     networks:
@@ -43,7 +50,12 @@ services:
       NODE_ID: node-b
       NODE_NAME: "模拟节点B"
       CAPACITY_MB: "8192"
+      DEFAULT_LOAD_DELAY: "0.4"
       DEFAULT_UNLOAD_DELAY: "0.2"
+      NODE_CREDENTIAL: "${NODE_B_CREDENTIAL:-local-node-b-initial-cred-9b7e40}"
+      NODE_STATE_FILE: /data/node-state.json
+    volumes:
+      - node-b-data:/data
     ports:
       - "9002:9002"
     networks:
@@ -55,3 +67,5 @@ networks:
 
 volumes:
   platform-data:
+  node-a-data:
+  node-b-data:

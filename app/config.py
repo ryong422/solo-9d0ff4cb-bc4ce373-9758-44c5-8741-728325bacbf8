@@ -43,6 +43,30 @@ HEALTH_INTERVAL = float(os.environ.get("HEALTH_INTERVAL", "10.0"))
 NODES: list[NodeConfig] = _nodes_from_env()
 NODE_MAP: dict[str, NodeConfig] = {n.node_id: n for n in NODES}
 
+
+def _initial_credentials() -> dict[str, str]:
+    """初始工作凭据：格式 id|凭据，多个用逗号分隔。
+
+    生产/容器环境由 Docker Compose 显式注入，与各节点容器的 NODE_CREDENTIAL 对齐；
+    未配置的节点使用开发默认值（仅本地模拟使用）。已轮换过的凭据以 SQLite 为准，
+    绝不能用这里的初始值覆盖，否则重启会把旧凭据“复活”。
+    """
+    raw = os.environ.get("PLATFORM_NODE_CREDENTIALS", "")
+    explicit: dict[str, str] = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        nid, cred = item.split("|", 1)
+        explicit[nid.strip()] = cred.strip()
+    return {
+        n.node_id: explicit.get(n.node_id) or f"dev-cred-{n.node_id}"
+        for n in NODES
+    }
+
+
+INITIAL_CREDENTIALS: dict[str, str] = _initial_credentials()
+
 # 仍占用显存的副本状态集合
 RESERVED_STATUSES = (
     "PENDING", "LOADING", "LOADED", "TIMEOUT", "UNVERIFIED", "RELEASING",
